@@ -1,5 +1,5 @@
 import math
-from typing import Tuple
+from typing import Tuple, Optional
 
 from django.conf.locale import bs
 from jinja2.compiler import F
@@ -7,6 +7,8 @@ from safetensors import torch
 import torch
 import torch.nn as nn
 from transformers import PretrainedConfig
+from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers.models.fsmt.modeling_fsmt import DecoderLayer
 
 
 class ModelConfig(PretrainedConfig):
@@ -229,6 +231,7 @@ class Attention(nn.Module):
         output = self.resid_dropout(output)
         return output
 
+
 class MLP(nn.Module):
     def __init__(self, dim: int, hidden_dim: int, multiple_of: int, dropout: float):
         super().__init__()
@@ -286,3 +289,52 @@ class MLP(nn.Module):
             h = x + self.attention.forward(self.attention_norm(x), freqs_cos, freqs_sin)
             out = h + self.feed_forward.forward(self.ffn_norm(h))
             return out
+
+
+class Transformer(PretrainedConfig):
+    config_class = ModelConfig
+    last_loss: Optional[torch.Tensor]
+
+    def __init__(self, args: ModelConfig = None):
+        super().__init__(args)
+        self.args = args
+
+        # 词汇表大小
+        self.vocab_size = args.vocab_size
+        # 层数
+        self.n_layers = args.n_layers
+
+        # 词嵌入层 转换成神经网络可学习的连续向量
+        self.tok_embeddings = nn.Embedding(args.vocab_size, args.dim)
+        # Dropout层 在训练时随机将部分神经元输出置 0（按概率 args.dropout），防止过拟合。
+        self.dropout = nn.Dropout(args.dropout)
+        # Decoder层
+        self.layers = torch.nn.ModuleList()
+        for layer_id in range(args.n_layers):
+            self.layers.append(DecoderLayer(layer_id, args))
+        # 归一化层 缩放，防止梯度爆炸或者梯度消失
+        self.norm = RMSNorm(args.dim, eps=args.norm_eps)
+        # 输出层
+        self.output = nn.Linear(args.dim, args.vocab_size, bias=False)
+
+        # 将词嵌入层的权重与输出层的权重共享
+        self.tok_embeddings.weight = self.output.weight
+
+        # 预计算相对位置嵌入的频率 Transformer的旋转位置编码 注意力机制本身不关心token顺序，通过旋转位置编码来记忆顺序
+        freqs_cos, freqs_sin = precompute_freqs_cis(self.args.dim // self.args.n_heads, self.args.max_seq_len)
+        # register_buffer是 nn.Module 的方法，用来在模型里注册一个不会被优化器更新的张量 它会跟随模型一起存到 state_dict
+        # 会在 .to(device)、.cuda() 等操作时自动移动到同样的设备（CPU/GPU） 常用于存放固定的常量，比如位置编码、掩码等
+        # 这里是把对应的cos，sin预计算结果放到模型里，方便forward时使用，但不让它被训练，也不保存到权重文件里。
+        self.register_buffer("freqs_cos", freqs_cos, persisten=False)
+        self.register_buffer("freqs_sin", freqs_sin, persisten=False)
+
+        self.apply(self._init_weights)  # 初始化所有权重
+        for pn, p in self.named_parameters():  # 获取参数名和参数张量
+            if pn.endswith('w3.weight') or pn.endswith('wo.weight'):  # 以这两个为结尾通常对应 前馈网络最后一层权重（w3） 多头注意力输出投影的权重（wo）
+                # 这两处不处理容易引发方差累积问题，所以要缩放初始化
+                torch.nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * args.n_layers))
+
+        self.last_loss = None
+        self.OUT = CausalLMOutputWithPast()  # 语言模型在forward时返回的标准类型
+        # 收集模型所有子模块的名字，并放到 self.no_split_modules 这个列表里
+        self.no_split_modules = [name for name, _ in self.named_modules()]
