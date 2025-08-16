@@ -2,13 +2,14 @@ import math
 from typing import Tuple, Optional
 
 from django.conf.locale import bs
-from jinja2.compiler import F
+import torch.nn.functional as F
 from safetensors import torch
 import torch
-import torch.nn as nn
-from transformers import PretrainedConfig
+from torch import nn
+
+from transformers import PreTrainedModel, AutoTokenizer
 from transformers.modeling_outputs import CausalLMOutputWithPast
-from transformers.models.fsmt.modeling_fsmt import DecoderLayer
+from transformers import PretrainedConfig
 
 
 class ModelConfig(PretrainedConfig):
@@ -77,19 +78,6 @@ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
     )
 
 
-def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
-    bs, slen, nn_kv_heads, head_dim = x.shape
-
-    if n_rep == 1:
-        return x
-
-    return (
-        x[:, :, :, None, :]  # None的位置是新扩展的维度，LLaMA2模型需要将键和值的维度扩展到和查询的维度一样，这样才能进行计算
-        .expand(bs, slen, nn_kv_heads, n_rep, head_dim)
-        .reshape(bs, slen, nn_kv_heads * n_rep, head_dim)
-    )
-
-
 # 旋转嵌入，为注意力机制提供更强的上下文信息
 def precompute_freqs_cis(dim: int, end: int, theta: float = 10000.0):
     # dim在这里指的是每个头的dim，即dim // n_head
@@ -146,7 +134,7 @@ def apply_rotary_emb(
 # 构建Attention模块
 class Attention(nn.Module):
     def __int__(self, args: ModelConfig):
-        super().__int__()
+        super().__init__()
         self.n_kv_heads = args.n_heads if args.n_kv_heads is None else args.n_kv_heads
         assert args.n_heads % self.n_kv_heads == 0
 
@@ -257,38 +245,38 @@ class MLP(nn.Module):
         # 最后，通过第二层线性变换和dropout层
         return self.dropout(self.w2(F.silu(self.w1(x)) * self.w3(x)))
 
-    class DecoderLayer(nn.Module):
-        def __init__(self, layer_id: int, args: ModelConfig):
-            super().__init__()
-            # 定义多头注意力的头数
-            self.n_heads = args.n_heads
-            # 定义输入维度
-            self.dim = args.dim
-            # 定义每个头的维度，等于输入维度除以头数
-            self.head_dim = args.dim // args.n_heads
-            # 定义LLaMA2Attention对象，用于进行多头注意力计算
-            self.attention = Attention(args)
-            # 定义LLaMAMLP对象，用于进行前馈神经网络计算
-            self.feed_forward = MLP(
-                dim=args.dim,
-                hidden_dim=args.hidden_dim,
-                multiple_of=args.multiple_of,
-                dropout=args.dropout,
-            )
-            # 定义层的ID
-            self.layer_id = layer_id
-            # 定义注意力计算的归一化层
-            self.attention_norm = RMSNorm(args.dim, eps=args.norm_eps)
-            # 定义前馈神经网络计算的归一化层
-            self.ffn_norm = RMSNorm(args.dim, eps=args.norm_eps)
+class DecoderLayer(nn.Module):
+    def __init__(self, layer_id: int, args: ModelConfig):
+        super().__init__()
+        # 定义多头注意力的头数
+        self.n_heads = args.n_heads
+        # 定义输入维度
+        self.dim = args.dim
+        # 定义每个头的维度，等于输入维度除以头数
+        self.head_dim = args.dim // args.n_heads
+        # 定义LLaMA2Attention对象，用于进行多头注意力计算
+        self.attention = Attention(args)
+        # 定义LLaMAMLP对象，用于进行前馈神经网络计算
+        self.feed_forward = MLP(
+            dim=args.dim,
+            hidden_dim=args.hidden_dim,
+            multiple_of=args.multiple_of,
+            dropout=args.dropout,
+        )
+        # 定义层的ID
+        self.layer_id = layer_id
+        # 定义注意力计算的归一化层
+        self.attention_norm = RMSNorm(args.dim, eps=args.norm_eps)
+        # 定义前馈神经网络计算的归一化层
+        self.ffn_norm = RMSNorm(args.dim, eps=args.norm_eps)
 
-        def forward(self, x, freqs_cos, freqs_sin):
-            # 前向传播函数
-            # 首先，输入x经过注意力归一化层，然后进行注意力计算，结果与输入x相加得到h
-            # 然后，h经过前馈神经网络归一化层，然后进行前馈神经网络计算，结果与h相加得到输出
-            h = x + self.attention.forward(self.attention_norm(x), freqs_cos, freqs_sin)
-            out = h + self.feed_forward.forward(self.ffn_norm(h))
-            return out
+    def forward(self, x, freqs_cos, freqs_sin):
+        # 前向传播函数
+        # 首先，输入x经过注意力归一化层，然后进行注意力计算，结果与输入x相加得到h
+        # 然后，h经过前馈神经网络归一化层，然后进行前馈神经网络计算，结果与h相加得到输出
+        h = x + self.attention.forward(self.attention_norm(x), freqs_cos, freqs_sin)
+        out = h + self.feed_forward.forward(self.ffn_norm(h))
+        return out
 
 
 class Transformer(PretrainedConfig):
@@ -338,3 +326,104 @@ class Transformer(PretrainedConfig):
         self.OUT = CausalLMOutputWithPast()  # 语言模型在forward时返回的标准类型
         # 收集模型所有子模块的名字，并放到 self.no_split_modules 这个列表里
         self.no_split_modules = [name for name, _ in self.named_modules()]
+
+        # 用正态分布初始化权重（均值 0，方差小），能让训练更稳定，防止一开始参数过大导致梯度爆炸。
+        def _init_weights(self, module):
+            # 初始化全连接层Linear
+            if isinstance(module, nn.Linear):  # 权重初始化 均值0，标准差0.02的正态分布
+                torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+                if module.bias is not None:
+                    # 如果有偏置，把偏置初始化为0
+                    torch.nn.init.zeros_(module.bias)
+                elif isinstance(module, nn.Embedding):
+                    # 嵌入曾Embedding（通常为词向量矩阵）
+                    torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+
+        def forward(self, tokens: torch.Tensor, targets: Optional[torch.Tensor] = None, **kwargs) -> torch.Tensor:
+            """
+            - tokens: Optional[torch.Tensor], 输入 token 张量。
+            - targets: Optional[torch.Tensor], 目标 token 张量。
+            - kv_cache: bool, 是否使用键值缓存。
+            - kwargs: 其他关键字参数。
+
+            - self.OUT: CausalLMOutputWithPast, 包含 logits 和损失。
+            """
+            if 'input_ids' in kwargs:
+                tokens = kwargs['input_ids']  # token序列数
+            if 'attention_mask' in kwargs:
+                targets = kwargs['attention_mask']  # 指示哪些位置是真实 token，哪些是 padding
+
+                # 前向传播函数
+                # 批大小：一次训练输入了多少条样本，序列长度 分词之后每个样本的 token 个数
+                _bsz, seqlen = tokens.shape  # == [batch_size, sequence_length]
+                # 通过词嵌入层和Dropout层
+                h = self.tok_embeddings(tokens)
+                h = self.dropout(h)
+                # 获取相对位置嵌入的频率 用于给Q、K引入位置信息
+                freqs_cos = self.freqs_cos[:seqlen]
+                freqs_sin = self.freqs_sin[:seqlen]
+
+                # 通过Decoder层
+                """
+                依次通过多个 Transformer Decoder Layer。每一层会做：
+                自注意力（带 RoPE 位置编码）
+                前馈网络 (FFN)
+                残差连接 + LayerNorm
+                这样逐层加工，逐渐提取序列特征。
+                """
+                for layer in self.layers:
+                    h = layer(h, freqs_cos, freqs_sin)
+                # 通过归一化层 最后再做一次 LayerNorm，保证数值稳定。
+                # 这是 Transformer 的常见结构（PreNorm / PostNorm），通常放在最后一层保证输出平稳。
+                h = self.norm(h)
+
+                if targets is not None:  # 给了targets是训练模式
+                    logits = self.output(h)  # self.output 通常是一个 nn.Linear(hidden_dim, vocab_size)，把隐藏层向量映射到词表大小
+                    self.last_loss = F.cross_entropy(logits.view(-1, logits.size(-1)),
+                                                     targets.view(-1), ignore_index=0, reduction='none')
+                    """
+                    logits.view(-1, vocab_size)：把[batch, seq_len, vocab_size]展平成二维，方便和目标对齐。
+                    targets.view(-1)：把[batch, seq_len]展平成一维，对应每个token的真实id。
+                    ignore_index=0：一般0是padding token，训练时不参与loss。
+                    reduction='none'：不做平均，返回每个位置的loss,方便后续再处理。
+                    """
+                else:  # 如果是None就表示为推理模式 只输出最后一个位置的预测结果
+                    logits = self.output(h[:, [-1], :])  # h[:,[-1],:] 取最后一个时间步（即“预测下一个 token”）
+                    self.last_loss = None
+
+                # 设置输出
+                self.OUT.__setitem__('logits', logits)
+                self.OUT.__setitem__('last_loss', self.last_loss)
+                return self.OUT
+
+        @torch.inference_mode()
+        def generate(self, idx, stop_id=None, max_new_tokens=256, temperature=1.0, top_k=None):
+            """
+            给定输入序列 idx（形状为 (bz,seq_len) 的长整型张量），通过多次生成新 token 来完成序列。
+            在 model.eval() 模式下运行。效率较低的采样版本，没有使用键k/v cache。
+            """
+            index = idx.shape[1]
+            for _ in range(max_new_tokens):
+                # 如果序列上下文过长，截断它到最大长度
+                idx_cond = idx if idx.size(1) <= self.args.max_seq_len else idx[:, -self.args.max_seq_len:]
+
+                logits = self(idx_cond).logits
+                logits = logits[:, -1, :]
+
+                if temperature == 0.0:
+                    _, idx_next = torch.topk(logits, k=1, dim=-1)
+                else:
+                    logits = logits / temperature
+                    if top_k is not None:
+                        v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                        logits[logits < v[:, [-1]]] = -float('Inf')
+                    probs = F.softmax(logits, dim=1)
+                    idx_next = torch.multinomial(probs, num_samples=1)
+
+                    if idx_next == stop_id:
+                        break
+
+                    # 将采样的索引添加到序列中并继续
+                    idx = torch.cat((idx, idx_next), dim=1)
+
+            return idx[:, index:]  # 只返回生成的token
